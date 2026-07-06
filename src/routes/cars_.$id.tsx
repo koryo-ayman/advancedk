@@ -1,21 +1,19 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { PageLayout } from "@/components/site/PageLayout";
-import { VehicleCard } from "@/components/site/VehicleCard";
 import { CarDamageDiagram } from "@/components/site/CarDamageDiagram";
 import { useI18n, fmt } from "@/lib/i18n";
-import { calculate, PORTS } from "@/lib/import-calc";
-import { getVehicleBySlug, listVehicles } from "@/lib/catalog.functions";
+import { getVehicleBySlug } from "@/lib/catalog.functions";
 import { createReservation } from "@/lib/payments.functions";
 import { supabase } from "@/integrations/supabase/client";
 import { WA_NUMBER, waLink } from "@/lib/whatsapp";
 import {
   Calendar, Gauge, Fuel, Settings2, Palette, Zap, Circle, Car as CarIcon,
-  Navigation, Shield, Hash, Fingerprint, Check, CheckCircle2, AlertTriangle,
-  XCircle, Info, MessageCircle, ChevronLeft, ChevronRight, ChevronDown,
-  BadgeCheck, Search,
+  Navigation, Shield, Hash, Fingerprint, Check, MessageCircle,
+  ChevronLeft, ChevronRight, BadgeCheck, Search,
+  CheckCircle2, AlertTriangle, XCircle,
 } from "lucide-react";
 
 export const Route = createFileRoute("/cars_/$id")({
@@ -28,23 +26,28 @@ function CarDetail() {
   const { lang } = useI18n();
   const navigate = useNavigate();
   const fetcher = useServerFn(getVehicleBySlug);
-  const listFn = useServerFn(listVehicles);
   const reserve = useServerFn(createReservation);
 
   const { data: v, isLoading } = useQuery({
     queryKey: ["vehicle", params.id],
     queryFn: () => fetcher({ data: { slug: params.id } }),
   });
-  const { data: similar } = useQuery({
-    queryKey: ["vehicles", "similar"],
-    queryFn: () => listFn({ data: { limit: 12 } }),
-    enabled: !!v,
-  });
 
   const [active, setActive] = useState(0);
-  const [port, setPort] = useState(PORTS[0].id);
   const [reserving, setReserving] = useState(false);
-  const [calcOpen, setCalcOpen] = useState(false);
+
+  // Live KRW → SAR / USD exchange rate (falls back silently to stored prices on failure).
+  const [exchangeRate, setExchangeRate] = useState<{ sar: number; usd: number } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("https://open.er-api.com/v6/latest/KRW")
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && d?.rates?.SAR) setExchangeRate({ sar: d.rates.SAR, usd: d.rates.USD ?? 0 });
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   if (isLoading) return <DetailSkeleton />;
 
@@ -77,7 +80,8 @@ function CarDetail() {
   const priceSAR = veh.price_sar != null ? Number(veh.price_sar) : null;
   const priceKRW = veh.price_krw != null ? Number(veh.price_krw) : null;
   const priceUSD = veh.price_usd != null ? Number(veh.price_usd) : null;
-  const calc = priceKRW && priceKRW > 0 ? calculate({ priceKRW, portId: port, fuel: (veh.fuel as any) || "petrol" }) : null;
+  const livePriceSar = exchangeRate && priceKRW ? Math.round(priceKRW * exchangeRate.sar) : priceSAR;
+  const livePriceUsd = exchangeRate && priceKRW ? Math.round(priceKRW * exchangeRate.usd) : priceUSD;
   const depositSAR = Number(veh.deposit_sar ?? Math.max(500, Math.round((priceSAR ?? 0) * 0.05)));
 
   const fullUrl = typeof window !== "undefined" ? window.location.href : "";
@@ -149,19 +153,18 @@ function CarDetail() {
   const description = lang === "ar" ? veh.description_ar : veh.description;
   const options: string[] = Array.isArray(veh.options) ? veh.options.filter(Boolean) : [];
 
-  // Vehicle history tone
+  // Accident/inspection status → bilingual banner (mapper stores an English string).
   const accidentStr = String(veh.accident_history ?? "");
+  const hasAccident = /accident recorded/i.test(accidentStr);
+  const hasMinor = /minor|repair/i.test(accidentStr);
   const historyTone = accidentStr
-    ? /accident recorded|حادث/i.test(accidentStr)
-      ? { cls: "bg-destructive/10 border-destructive/30 text-destructive", Icon: XCircle }
-      : /minor|repair|إصلاح/i.test(accidentStr)
-        ? { cls: "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400", Icon: AlertTriangle }
-        : { cls: "bg-green-500/10 border-green-500/30 text-green-700 dark:text-green-400", Icon: CheckCircle2 }
+    ? hasAccident
+      ? { cls: "bg-destructive/10 border-destructive/30 text-destructive", Icon: XCircle, ar: "يوجد حادث مسجّل", en: "Accident recorded" }
+      : hasMinor
+        ? { cls: "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400", Icon: AlertTriangle, ar: "إصلاحات طفيفة فقط — بدون حادث هيكلي", en: "Minor repairs only — no structural accident" }
+        : { cls: "bg-green-500/10 border-green-500/30 text-green-700 dark:text-green-400", Icon: CheckCircle2, ar: "لا يوجد تاريخ حوادث", en: "No accident history" }
     : null;
-  const warnings: string[] = String(veh.inspection_notes ?? "").split(" | ").map((s) => s.trim()).filter(Boolean);
   const hasInspectionData = !!(veh.inspection_info || veh.engine_diagnostics || (veh.body_damage?.length ?? 0) > 0);
-
-  const similarList = (similar ?? []).filter((s: any) => s.id !== veh.id && s.make === veh.make).slice(0, 4);
 
   const SectionTitle = ({ children }: { children: React.ReactNode }) => (
     <h2 className="text-lg font-semibold mb-4">{children}</h2>
@@ -235,22 +238,30 @@ function CarDetail() {
 
               {/* Price block */}
               <div className="rounded-xl border border-border bg-card p-5">
-                {priceKRW != null && priceKRW > 0 && (
-                  <>
-                    <div className="text-xs font-semibold uppercase tracking-wide text-gold">
-                      {lang === "ar" ? "السعر الأصلي في كوريا" : "Original price in Korea"}
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <div className="text-xs uppercase tracking-wide text-muted-foreground">
+                      {lang === "ar" ? "السعر التقديري" : "Estimated Price"}
                     </div>
-                    <div className="text-lg font-semibold">₩{fmt(priceKRW)}</div>
-                  </>
-                )}
-                <div className="mt-3 text-xs font-semibold uppercase tracking-wide text-gold">
-                  {lang === "ar" ? "السعر التقديري النهائي (ريال)" : "Estimated landed price (SAR)"}
+                    <div className="mt-0.5 text-2xl font-bold text-gold leading-tight break-words">
+                      {livePriceSar != null ? `SAR ${livePriceSar.toLocaleString()}` : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs uppercase tracking-wide text-muted-foreground">
+                      {lang === "ar" ? "ما يعادل بالدولار" : "USD Equivalent"}
+                    </div>
+                    <div className="mt-0.5 text-2xl font-bold text-gold leading-tight break-words">
+                      {livePriceUsd != null ? `$ ${livePriceUsd.toLocaleString()}` : "—"}
+                    </div>
+                  </div>
                 </div>
-                <div className="text-4xl font-bold text-gold leading-tight">
-                  {priceSAR != null ? `SAR ${fmt(priceSAR)}` : "—"}
-                </div>
-                {priceUSD != null && (
-                  <div className="mt-1 text-sm text-muted-foreground">≈ ${fmt(priceUSD)}</div>
+                {exchangeRate && (
+                  <div className="mt-3 text-xs text-muted-foreground">
+                    {lang === "ar"
+                      ? `السعر: 1 وون = ${exchangeRate.sar.toFixed(6)} ريال`
+                      : `Rate: 1 KRW = ${exchangeRate.sar.toFixed(6)} SAR`}
+                  </div>
                 )}
               </div>
 
@@ -280,38 +291,6 @@ function CarDetail() {
                   <Search className="w-4 h-4" /> {lang === "ar" ? "طلب فحص" : "Request Inspection"}
                 </a>
               </div>
-
-              {/* Import cost breakdown */}
-              {calc && (
-                <div className="rounded-xl border border-border bg-surface">
-                  <button onClick={() => setCalcOpen((o) => !o)}
-                    className="w-full flex items-center justify-between p-4 lg:cursor-default">
-                    <span className="text-sm font-semibold">{lang === "ar" ? "تفصيل تكلفة الاستيراد" : "Import cost breakdown"}</span>
-                    <ChevronDown className={`w-4 h-4 lg:hidden transition-transform ${calcOpen ? "rotate-180" : ""}`} />
-                  </button>
-                  <div className={`${calcOpen ? "block" : "hidden"} lg:block px-4 pb-4`}>
-                    <label className="block mb-3">
-                      <span className="text-[10px] uppercase font-bold text-muted-foreground">{lang === "ar" ? "ميناء الوصول" : "Arrival port"}</span>
-                      <select value={port} onChange={(e) => setPort(e.target.value)}
-                        className="mt-1 w-full h-10 px-3 rounded-lg border border-border bg-card text-sm font-semibold">
-                        {PORTS.map((p) => <option key={p.id} value={p.id}>{p[lang]}</option>)}
-                      </select>
-                    </label>
-                    <dl className="text-sm space-y-1.5">
-                      <CalcRow k={lang === "ar" ? "سعر السيارة" : "Vehicle price"} v={calc.carPrice} />
-                      <CalcRow k={lang === "ar" ? "رسوم كوريا" : "Korea fees"} v={calc.koreaFees} />
-                      <CalcRow k={lang === "ar" ? "الشحن" : "Shipping"} v={calc.shipping} />
-                      <CalcRow k={lang === "ar" ? "الجمارك" : "Customs"} v={calc.customs} />
-                      <CalcRow k={lang === "ar" ? "ضريبة القيمة المضافة" : "VAT"} v={calc.vat} />
-                      <CalcRow k={lang === "ar" ? "التخليص" : "Clearance"} v={calc.clearance} />
-                    </dl>
-                    <div className="mt-3 pt-3 border-t border-border flex items-center justify-between">
-                      <span className="text-sm font-bold">{lang === "ar" ? "الإجمالي (ريال)" : "Total landed (SAR)"}</span>
-                      <span className="text-lg font-bold text-gold">{fmt(Math.round(calc.total))}</span>
-                    </div>
-                  </div>
-                </div>
-              )}
             </aside>
 
             {/* ===== LEFT DETAILS (mobile order 3, desktop col1 row2) ===== */}
@@ -327,7 +306,16 @@ function CarDetail() {
                         <div className="flex items-center gap-1.5 text-xs text-muted-foreground uppercase tracking-wide">
                           <Icon className="w-3.5 h-3.5" /> {s.label}
                         </div>
-                        <div className="mt-1 text-sm font-semibold break-words">{s.value}</div>
+                        {s.label === "VIN" ? (
+                          <div className="mt-1">
+                            <span className="text-sm font-semibold blur-sm select-none">{s.value}</span>
+                            <div className="mt-1 text-[10px] text-muted-foreground">
+                              {lang === "ar" ? "تواصل معنا لمعرفة رقم الهيكل" : "Contact us for VIN details"}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="mt-1 text-sm font-semibold break-words">{s.value}</div>
+                        )}
                       </div>
                     );
                   })}
@@ -358,14 +346,14 @@ function CarDetail() {
                 </section>
               )}
 
-              {/* Vehicle history */}
-              {(historyTone || veh.public_notes || hasInspectionData) && (
+              {/* Vehicle history + damage diagram */}
+              {(historyTone || hasInspectionData || veh.public_notes) && (
                 <section>
                   <SectionTitle>{lang === "ar" ? "تاريخ المركبة" : "Vehicle History"}</SectionTitle>
                   {historyTone && (
                     <div className={`rounded-lg border p-4 flex items-center gap-2 text-sm font-semibold ${historyTone.cls}`}>
                       <historyTone.Icon className="w-5 h-5 shrink-0" />
-                      <span className="min-w-0 break-words">{accidentStr}</span>
+                      <span className="min-w-0 break-words">{lang === "ar" ? historyTone.ar : historyTone.en}</span>
                     </div>
                   )}
                   {hasInspectionData && (
@@ -386,55 +374,17 @@ function CarDetail() {
                 </section>
               )}
 
-              {/* Export eligibility */}
-              {warnings.length > 0 && (
-                <section>
-                  <SectionTitle>{lang === "ar" ? "ملاحظات التصدير" : "Export Notes"}</SectionTitle>
-                  <div className="flex flex-col gap-2">
-                    {warnings.map((w, i) => {
-                      const restricted = /restrict|محظور|ممنوع/i.test(w);
-                      return (
-                        <div key={i}
-                          className={`flex items-start gap-2 rounded-lg border px-3 py-2.5 text-sm ${
-                            restricted
-                              ? "bg-destructive/10 border-destructive/30 text-destructive"
-                              : "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400"
-                          }`}>
-                          <Info className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span className="min-w-0 break-words">{w}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              {/* Repair history (from accident endpoint) */}
-              {(veh.simple_repairs?.length > 0 || veh.structural_repairs?.length > 0) && (
-                <section>
-                  <SectionTitle>{lang === "ar" ? "سجل الإصلاحات" : "Repair History"}</SectionTitle>
-                  <div className="grid sm:grid-cols-2 gap-4">
-                    {veh.simple_repairs?.length > 0 && (
-                      <RepairTable title={lang === "ar" ? "ألواح الهيكل الخارجي" : "Body Panels"} rows={veh.simple_repairs} lang={lang} />
-                    )}
-                    {veh.structural_repairs?.length > 0 && (
-                      <RepairTable title={lang === "ar" ? "الهيكل الإنشائي" : "Structural"} rows={veh.structural_repairs} lang={lang} />
-                    )}
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {lang === "ar"
-                      ? "X = تم الاستبدال · W = تم الإصلاح"
-                      : "X = Replaced · W = Repaired"}
-                  </p>
-                </section>
-              )}
-
               {/* Inspection & registration */}
               {veh.inspection_info && (veh.vin || veh.inspection_info.inspectionValidUntil || veh.inspection_info.engineType) && (
                 <section>
                   <SectionTitle>{lang === "ar" ? "الفحص والتسجيل" : "Inspection & Registration"}</SectionTitle>
                   <div className="rounded-lg border border-border bg-card divide-y divide-border text-sm">
-                    {veh.vin && <DataRow k="VIN" v={veh.vin} />}
+                    {veh.vin && (
+                      <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                        <span className="text-muted-foreground">VIN</span>
+                        <span className="font-semibold text-end blur-sm select-none" title={lang === "ar" ? "تواصل معنا لمعرفة رقم الهيكل" : "Contact us for VIN details"}>{veh.vin}</span>
+                      </div>
+                    )}
                     {veh.inspection_info.firstRegistration && <DataRow k={lang === "ar" ? "أول تسجيل" : "First registration"} v={fmtDate(veh.inspection_info.firstRegistration)} />}
                     {veh.inspection_info.inspectionValidFrom && <DataRow k={lang === "ar" ? "الفحص من" : "Inspection valid from"} v={fmtDate(veh.inspection_info.inspectionValidFrom)} />}
                     {veh.inspection_info.inspectionValidUntil && <DataRow k={lang === "ar" ? "الفحص حتى" : "Inspection valid until"} v={fmtDate(veh.inspection_info.inspectionValidUntil)} />}
@@ -473,16 +423,6 @@ function CarDetail() {
               )}
             </div>
           </div>
-
-          {/* Similar vehicles — full width below */}
-          {similarList.length > 0 && (
-            <section className="mt-14">
-              <SectionTitle>{lang === "ar" ? `المزيد من سيارات ${veh.make}` : `More ${veh.make} Vehicles`}</SectionTitle>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
-                {similarList.map((s: any) => <VehicleCard key={s.id} v={s} />)}
-              </div>
-            </section>
-          )}
         </div>
       </div>
     </PageLayout>
@@ -500,15 +440,6 @@ function QuickSpec({ icon: Icon, label, value }: { icon: any; label: string; val
   );
 }
 
-function CalcRow({ k, v }: { k: string; v: number }) {
-  return (
-    <div className="flex justify-between gap-3">
-      <dt className="text-muted-foreground">{k}</dt>
-      <dd className="font-semibold">{fmt(Math.round(v))}</dd>
-    </div>
-  );
-}
-
 function fmtDate(d?: string | null): string {
   if (!d) return "—";
   const s = String(d);
@@ -521,26 +452,6 @@ function DataRow({ k, v }: { k: string; v: string }) {
     <div className="flex items-center justify-between gap-3 px-4 py-2.5">
       <span className="text-muted-foreground">{k}</span>
       <span className="font-semibold text-end break-words min-w-0">{v}</span>
-    </div>
-  );
-}
-
-function RepairTable({ title, rows, lang }: { title: string; rows: { partName: string; status: string; marker: "X" | "W" }[]; lang: "ar" | "en" }) {
-  return (
-    <div className="rounded-lg border border-border bg-card overflow-hidden">
-      <div className="px-4 py-2.5 border-b border-border text-xs font-bold uppercase tracking-wide text-muted-foreground">{title}</div>
-      <div className="divide-y divide-border">
-        {rows.map((r, i) => (
-          <div key={i} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm">
-            <span className="min-w-0 break-words">{r.partName}</span>
-            <span className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold ${
-              r.marker === "X" ? "bg-destructive/15 text-destructive" : "bg-amber-500/15 text-amber-700 dark:text-amber-400"
-            }`}>
-              {r.marker} · {lang === "ar" ? (r.marker === "X" ? "استبدال" : "إصلاح") : r.status}
-            </span>
-          </div>
-        ))}
-      </div>
     </div>
   );
 }

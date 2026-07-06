@@ -4,7 +4,7 @@
 
 import { normalizeImageUrl } from "./encar.api";
 
-type RawOption = { optionName?: string };
+type RawOption = { optionName?: string; name?: string; originalName?: string };
 type RawOptionCategory = { options?: RawOption[] };
 
 type RawEncarCar = {
@@ -27,6 +27,8 @@ type RawEncarCar = {
   type?: string;
   displacement?: number;
   location?: string;
+  driveType?: string;
+  drive_type?: string;
   options?: RawOptionCategory[] | Record<string, RawOptionCategory>;
   accidentHistory?: { hasAccident?: boolean; hasSimpleRepair?: boolean };
   exportEligibility?: { warnings?: string[] };
@@ -84,9 +86,10 @@ function flattenOptions(options: RawEncarCar["options"]): string[] {
   const categories: RawOptionCategory[] = Array.isArray(options)
     ? options
     : (Object.values(options) as RawOptionCategory[]);
-  return categories.flatMap((cat) =>
-    (cat.options ?? []).map((o) => o.optionName).filter(Boolean) as string[],
-  );
+  // Always use the English `optionName` (never `originalName`, which is Korean).
+  return categories
+    .flatMap((cat) => (cat.options ?? []).map((o) => o.optionName ?? o.name ?? ""))
+    .filter(Boolean) as string[];
 }
 
 function truthy(v: unknown): boolean {
@@ -117,12 +120,20 @@ export function buildBodyDamage(repairHistory: any): BodyDamageItem[] {
   if (simple.length === 14 && structural.length === 23) return [];
 
   const markerCode = (r: any): "X" | "W" => (r?.status === "Replaced" || r?.rankCode === "1" ? "X" : "W");
+  // Never surface Korean text — prefer the English name; if it contains CJK/Hangul, use the code.
+  const hasCJK = (s?: string) => !!s && /[㄰-㆏가-힣一-鿿]/.test(s);
+  const cleanName = (r: any): string => {
+    const en = r.partNameEnglish;
+    if (en && !hasCJK(en)) return en;
+    if (r.partName && !hasCJK(r.partName)) return r.partName;
+    return r.code ?? "";
+  };
   const items: BodyDamageItem[] = [];
   for (const r of simple) {
-    items.push({ partCode: r.code, partName: r.partNameEnglish ?? r.partName, group: "skin", marker: markerCode(r), status: r.status });
+    items.push({ partCode: r.code, partName: cleanName(r), group: "skin", marker: markerCode(r), status: r.status });
   }
   for (const r of structural) {
-    items.push({ partCode: r.code, partName: r.partNameEnglish ?? r.partName, group: "skeleton", marker: markerCode(r), status: r.status });
+    items.push({ partCode: r.code, partName: cleanName(r), group: "skeleton", marker: markerCode(r), status: r.status });
   }
   return items;
 }
@@ -143,8 +154,17 @@ function formatExportWarnings(eligibility: RawEncarCar["exportEligibility"]): st
 
 function parseDriveTypeFromTitle(title?: string): string | null {
   if (!title) return null;
-  const m = title.match(/\b(AWD|4WD|4MATIC|FWD|RWD|Quattro|xDrive)\b/i);
-  return m ? m[1] : null;
+  const t = title;
+  // Specific brand systems first (they contain generic tokens like "4WD").
+  if (/e-?4WD/i.test(t)) return "Electric AWD";
+  if (/\bHTRAC\b/i.test(t)) return "AWD (HTRAC)";
+  if (/\bxDrive\b/i.test(t)) return "AWD (xDrive)";
+  if (/\bQuattro\b/i.test(t)) return "AWD (Quattro)";
+  if (/\b4MATIC\b/i.test(t)) return "AWD (4MATIC)";
+  if (/\b(AWD|4WD|4x4|4×4)\b/i.test(t)) return "AWD / 4WD";
+  if (/\bRWD\b/i.test(t)) return "RWD";
+  if (/\b(FWD|2WD)\b/i.test(t)) return "FWD / 2WD";
+  return null;
 }
 
 type DetailBundle = {
@@ -233,7 +253,7 @@ export function mapEncarToVehicle(raw: unknown, bundle?: DetailBundle) {
     engine_cc: data.displacement ?? null,
     cylinders: null,
     body_type: data.bodyType ?? data.type ?? null,
-    drive_type: parseDriveTypeFromTitle(data.title),
+    drive_type: data.driveType ?? data.drive_type ?? parseDriveTypeFromTitle(data.title),
     price_krw: priceKRW,
     price_usd: data.prices?.USD ?? null,
     price_sar: priceKRW ? Math.round(priceKRW * SAR_PER_KRW) : null,
